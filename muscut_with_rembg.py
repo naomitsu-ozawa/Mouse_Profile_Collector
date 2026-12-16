@@ -108,7 +108,7 @@ def main(
         )
 
     if cnn_conf is None:
-        cnn_conf = 0.7
+        cnn_conf = 0.5
         print(f"cnn_conf: default {cnn_conf}")
     else:
         print(f"cnn_conf = {cnn_conf}")

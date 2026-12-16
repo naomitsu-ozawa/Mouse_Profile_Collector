@@ -80,7 +80,7 @@ def run_model_check(
     movie_path: Path,
     output_path: Path,
     yolo_conf: float = 0.5,
-    cnn_conf: float = 0.7,
+    cnn_conf: float = 0.5,
     pint: int = 2600,
 ) -> Path:
     loaded = load_models()
@@ -261,7 +261,7 @@ def main() -> int:
     parser.add_argument("--movie", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--yolo-conf", type=float, default=0.5)
-    parser.add_argument("--cnn-conf", type=float, default=0.7)
+    parser.add_argument("--cnn-conf", type=float, default=0.5)
     parser.add_argument("--pint-threshold", type=int, default=2600)
     args = parser.parse_args()
 

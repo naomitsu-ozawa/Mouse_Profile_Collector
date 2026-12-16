@@ -46,7 +46,7 @@ DEFAULT_SETTINGS = {
     "yolo_model": "muscut_models/yolo.pt" if SYSTEM_NAME != "Darwin" else "muscut_models/yolo.mlmodel",
     "cnn_model": "muscut_models/cnn/savedmodel" if SYSTEM_NAME != "Darwin" else "muscut_models/ct_cnn.mlmodel",
     "yolo_conf": 0.5,
-    "cnn_conf": 0.7,
+    "cnn_conf": 0.5,
     "rembg_model": "isnet-general-use",
     "rembg_alpha_matting": False,
     "rembg_alpha_matting_foreground_threshold": 240,
