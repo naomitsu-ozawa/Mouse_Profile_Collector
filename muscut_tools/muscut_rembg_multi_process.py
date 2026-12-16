@@ -36,10 +36,11 @@ def main(input_path):
     session_options = ort.SessionOptions()
 
     cuda_provider_options = {
-        # 'gpu_mem_linit': '2147483648'
-        # 'gpu_mem_linit': '1610612736'
-        'gpu_mem_linit': 1.4 * 1024 * 1024 * 1024
-        # 'gpu_mem_linit': 0.5 * 1024 * 1024 * 1024
+        # 'gpu_mem_limit': '2147483648'
+        # 'gpu_mem_limit': '1610612736'
+        'gpu_mem_limit': int(1.4 * 1024 * 1024 * 1024),
+        'cudnn_conv_use_max_workspace': '0',
+        # 'gpu_mem_limit': 0.5 * 1024 * 1024 * 1024
     }
 
     if os_name == "Darwin":
@@ -65,6 +66,11 @@ def main(input_path):
         sess_options=session_options,
         providers=providers,
     )
+
+    if os_name != "Darwin":
+        session.inner_session.set_providers(
+            ["CUDAExecutionProvider"], [cuda_provider_options]
+        )
 
     # Check if the session is using GPU
     if 'CUDAExecutionProvider' in session.providers:
