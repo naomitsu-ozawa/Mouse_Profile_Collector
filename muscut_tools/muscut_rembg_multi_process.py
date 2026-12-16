@@ -38,7 +38,7 @@ def main(input_path):
     cuda_provider_options = {
         # 'gpu_mem_limit': '2147483648'
         # 'gpu_mem_limit': '1610612736'
-        'gpu_mem_limit': int(1.4 * 1024 * 1024 * 1024),
+        'gpu_mem_limit': int(1.0 * 1024 * 1024 * 1024),
         'cudnn_conv_use_max_workspace': '0',
         # 'gpu_mem_limit': 0.5 * 1024 * 1024 * 1024
     }
