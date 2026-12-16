@@ -7,5 +7,6 @@
   "rembg_alpha_matting": false,
   "rembg_alpha_matting_foreground_threshold": 240,
   "rembg_alpha_matting_background_threshold": 10,
-  "rembg_alpha_matting_erode_size": 10
+  "rembg_alpha_matting_erode_size": 10,
+  "selected_gpu": "GPU-9caa5f9e-9e46-31aa-de95-861266e2aa24"
 }
