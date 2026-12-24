@@ -13,6 +13,7 @@ import numpy as np
 from tqdm import tqdm
 
 from muscut_functions import cv_functions
+from muscut_functions.frame_store import DiskImageList
 from muscut_tools import (
     all_save,
     kmeans,
@@ -99,7 +100,9 @@ def main(
         total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
 
     for_kmeans_array = []
-    for_kmeans_fullframe = []
+    for_kmeans_fullframe = DiskImageList(
+        f"croped_image/{movie_file_name}/frames_temp", image_flag
+    )
     for_kmeans_frame_no = []
 
     count = 0
@@ -281,6 +284,7 @@ def main(
     # Release the video capture object and close the display window
     cap.release()
     cv_functions.safe_close_all_windows()
+    for_kmeans_fullframe.flush()
 
     print("\033[32m顔検出完了\033[0m")
 
@@ -313,6 +317,8 @@ def main(
             dev_flag
         )
 
+    for_kmeans_fullframe.remove()
+
     #####
     input_path = f"{save_path}"
     # rembg
@@ -330,6 +336,7 @@ def main(
 
     # muscut cutting
     muscut_cutting_multi_process.main(input_path, rembg_images, file_names, device, yolo_model, mode)
+    rembg_images.remove()
 
     try:
         shutil.rmtree(f"{save_path}/selected_imgs")

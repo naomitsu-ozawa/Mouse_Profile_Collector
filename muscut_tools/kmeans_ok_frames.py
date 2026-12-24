@@ -18,6 +18,8 @@ from sklearn.datasets import make_blobs
 from sklearn.manifold import TSNE
 from tqdm import tqdm
 
+from muscut_functions.frame_store import DiskImageList
+
 try:
     from umap import UMAP
 except ImportError:
@@ -203,10 +205,20 @@ def process_images(
 ):
     for j in range(start, end):
         label = kmeans.labels_[j]
-        img = imgs_list[j]
         # file_number = str(frame_no).zfill(6)
         file_number = for_kmeans_frame_no[j].zfill(6)
         idx = idx_list[j]
+        if isinstance(imgs_list, DiskImageList):
+            os.replace(
+                imgs_list.paths[j],
+                save_path
+                + "cluster{}/{}".format(
+                    label,
+                    f"class{label}_{video_name}-{file_number}_idx{idx}.{format_flag}",
+                ),
+            )
+            continue
+        img = imgs_list[j]
         if format_flag == "jpg":
             cv2.imwrite(
                 save_path

@@ -7,6 +7,8 @@ from tqdm import tqdm
 
 from multiprocessing import Pool
 
+from muscut_functions.frame_store import DiskImageList
+
 
 # %%
 def save_image(args):
@@ -31,6 +33,14 @@ def main(movie_path, img_array, for_kmeans_frame_no, image_flag):
 
     save_path = f"croped_image/{movie_file_name}/selected_imgs"
     os.makedirs(save_path, exist_ok=True)
+
+    if isinstance(img_array, DiskImageList):
+        for item_name, path in zip(for_kmeans_frame_no, img_array.paths):
+            os.replace(
+                path,
+                f"{save_path}/extract_{movie_file_name}_frame_{item_name}.{image_flag}",
+            )
+        return
 
     items = zip(for_kmeans_frame_no, img_array)
 
