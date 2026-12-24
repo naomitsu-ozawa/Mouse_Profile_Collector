@@ -20,6 +20,7 @@ from rembg import new_session, remove
 from tqdm import tqdm
 
 from muscut_functions import rembg_functions, global_functions, cv_functions
+from muscut_functions.frame_store import DiskImageList
 import multiprocessing
 
 os_name = platform.system()
@@ -30,7 +31,8 @@ def main(input_path):
     imgae_path = f"{input_path}/selected_imgs"
     imgs_files = glob.glob(f"{imgae_path}/*.png")
 
-    images, imgnames = cv_functions.read_images_parallel(imgs_files)
+    images = DiskImageList.from_files(imgs_files, imgae_path)
+    imgnames = [os.path.basename(path) for path in imgs_files]
 
 
     session_options = ort.SessionOptions()
