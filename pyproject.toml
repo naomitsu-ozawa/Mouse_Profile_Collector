@@ -13,7 +13,6 @@ dependencies = [
   "keras-cv==0.8.2; sys_platform != 'darwin'",
   "matplotlib>=3.8,<3.9",
   "numpy>=1.26,<1.27",
-  "onnxruntime==1.18.0; sys_platform != 'darwin'",
   "onnxruntime==1.19.0; sys_platform == 'darwin'",
   "onnxruntime-gpu==1.18.0; sys_platform != 'darwin'",
   "opencv-python==4.8.1.78; sys_platform == 'darwin'",
@@ -43,13 +42,14 @@ dependencies = [
   "nvidia-cuda-runtime-cu11==11.8.89; sys_platform != 'darwin'",
   "nvidia-cublas-cu11==11.11.3.6; sys_platform != 'darwin'",
   "nvidia-cufft-cu11==10.9.0.58; sys_platform != 'darwin'",
-  "nvidia-cudnn-cu11==8.7.0.84; sys_platform != 'darwin'",
+  "nvidia-cudnn-cu11==8.7.0.84; sys_platform == 'linux'",
   "nvidia-curand-cu11==10.3.0.86; sys_platform != 'darwin'",
   "nvidia-cusolver-cu11==11.4.1.48; sys_platform != 'darwin'",
   "nvidia-cusparse-cu11==11.7.5.86; sys_platform != 'darwin'",
-  "nvidia-nccl-cu11==2.16.5; sys_platform != 'darwin'",
+  "nvidia-nccl-cu11==2.16.5; sys_platform == 'linux'",
   "nvidia-cuda-cupti-cu11==11.8.87; sys_platform != 'darwin'",
   "nvidia-cuda-nvcc-cu11==11.8.89; sys_platform != 'darwin'",
+  "nvidia-cuda-nvrtc-cu11==11.8.89; sys_platform != 'darwin'",
 ]
 
 [project.optional-dependencies]
@@ -64,6 +64,10 @@ macos = []
 [tool.uv]
 package = true
 default-groups = []
+override-dependencies = [
+  "onnxruntime==1.19.0; sys_platform == 'darwin'",
+  "onnxruntime-gpu==1.18.0; sys_platform != 'darwin'",
+]
 environments = [
   "sys_platform == 'linux' and platform_machine != 'aarch64'",
   "sys_platform == 'win32'",
@@ -76,9 +80,9 @@ url = "https://download.pytorch.org/whl/cu118"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu118", extra = "linux-gpu" }]
-torchaudio = [{ index = "pytorch-cu118", extra = "linux-gpu" }]
-torchvision = [{ index = "pytorch-cu118", extra = "linux-gpu" }]
+torch = [{ index = "pytorch-cu118", extra = "linux-gpu", marker = "sys_platform != 'darwin'" }]
+torchaudio = [{ index = "pytorch-cu118", extra = "linux-gpu", marker = "sys_platform != 'darwin'" }]
+torchvision = [{ index = "pytorch-cu118", extra = "linux-gpu", marker = "sys_platform != 'darwin'" }]
 
 [dependency-groups]
 dev = [
