@@ -23,6 +23,17 @@ def _collect_nvidia_lib_dirs(project_root: Path) -> list[str]:
     return sorted(str(path) for path in nvidia_root.glob("*/lib") if path.is_dir())
 
 
+def _ensure_nvrtc_link(nvidia_lib_dirs: list[str]) -> None:
+    """Expose libnvrtc.so.11.2 as libnvrtc.so, the name cuDNN looks for."""
+    for lib_dir in nvidia_lib_dirs:
+        link = Path(lib_dir) / "libnvrtc.so"
+        if (Path(lib_dir) / "libnvrtc.so.11.2").exists() and not link.exists():
+            try:
+                link.symlink_to("libnvrtc.so.11.2")
+            except OSError as error:
+                print(f"libnvrtc.so のリンクを作成できませんでした: {error}")
+
+
 def main() -> None:
     project_root = Path(__file__).resolve().parents[1]
     app_path = project_root / "webui" / "app.py"
@@ -31,6 +42,7 @@ def main() -> None:
 
     if platform.system() == "Linux":
         nvidia_lib_dirs = _collect_nvidia_lib_dirs(project_root)
+        _ensure_nvrtc_link(nvidia_lib_dirs)
 
         if nvidia_lib_dirs:
             existing = env.get("LD_LIBRARY_PATH", "")
