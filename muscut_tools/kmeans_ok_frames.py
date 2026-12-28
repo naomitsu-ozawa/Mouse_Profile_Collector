@@ -302,7 +302,13 @@ def create_npy_image_list(for_kmeans_array, kmeans_cnn):
             cv2.cvtColor(img_npy, cv2.COLOR_BGR2RGB) for img_npy in for_kmeans_array
         ]
         img_npys = np.stack(img_npys, axis=0)
-        preds = kmeans_cnn.predict(img_npys, verbose=0)
+        preds = np.concatenate(
+            [
+                kmeans_cnn.predict(img_npys[i : i + 32], verbose=0)
+                for i in range(0, len(img_npys), 32)
+            ],
+            axis=0,
+        )
         # npy_image_list = [pred.flatten() for pred in preds]
         npy_image_list = [
             ((pred.flatten() - pred.min()) / (pred.max() - pred.min()))
