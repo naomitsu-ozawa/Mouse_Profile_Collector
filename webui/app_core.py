@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import webbrowser
 import zipfile
@@ -13,12 +14,14 @@ from pathlib import Path
 import json
 import platform
 
+import psutil
 from flask import Flask, abort, after_this_request, jsonify, redirect, render_template, request, send_file, url_for
 
 
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
 SETTINGS_PATH = APP_DIR / "settings.json"
+MEMORY_RECORDS_PATH = APP_DIR / "memory_records.json"
 MUSCUT_MODELS_DIR = REPO_ROOT / "muscut_models"
 CUSTOM_YOLO_DIR = MUSCUT_MODELS_DIR / "custom_yolo"
 CUSTOM_CNN_DIR = MUSCUT_MODELS_DIR / "custom_cnn"
@@ -27,10 +30,29 @@ DOWNLOAD_DIR = APP_DIR / "downloads"
 TMP_DIR = APP_DIR / "tmp"
 WORKSPACE_DIR = APP_DIR / "workspaces"
 MAX_TOTAL_CONCURRENT_JOBS = 8
+# 必要量を実測していない設定と、NVIDIA GPU の情報を取得できない環境で使う上限
 MODE_CONCURRENCY_LIMITS = {
     "standard": 8,
     "rembg": 3,
 }
+# 1件の必要量（GPUメモリ MiB, システムメモリ MiB）。4K動画・ピント1000の実測値
+# キー: (処理モードまたはツール, 横顔判定をスキップするか, すべて保存するか)
+JOB_MEMORY_MIB = {
+    ("standard", False, False): (840, 3923),
+    ("standard", False, True): (712, 1968),
+    ("standard", True, False): (840, 4695),
+    ("standard", True, True): (548, 2055),
+    ("rembg", False, False): (2030, 3890),
+    ("rembg", False, True): (1902, 2539),
+    ("rembg", True, False): (2030, 4758),
+    ("rembg", True, True): (1738, 2849),
+    ("kmeans_image_extractor", False, False): (520, 4450),
+}
+GPU_RESERVE_MIB = 1024
+SYSTEM_RESERVE_RATIO = 0.1
+QUEUE_RECHECK_SECONDS = 5.0
+MEMORY_RECORD_INTERVAL_SECONDS = 0.5
+MEMORY_STATE_MAX_AGE_SECONDS = 4.0
 SYSTEM_NAME = platform.system()
 REMBG_MODEL_OPTIONS = [
     "u2net",
@@ -65,6 +87,14 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 ACTIVE_JOB_IDS: set[str] = set()
 JOB_QUEUE: deque[str] = deque()
+SCHEDULE_LOCK = threading.Lock()
+QUEUE_RECHECK_TIMER: threading.Timer | None = None
+LAST_STARTED_JOB_ID: str | None = None
+MEMORY_STATE_LOCK = threading.Lock()
+MEMORY_STATE: dict | None = None
+MEMORY_STATE_TIME = 0.0
+MEMORY_RECORDS_LOCK = threading.Lock()
+MEMORY_RECORDS: dict[str, list[int]] = {}
 PREVIEW_JOBS: dict[str, dict] = {}
 PREVIEW_JOBS_LOCK = threading.Lock()
 MODEL_CHECK_JOBS: dict[str, dict] = {}
@@ -1028,18 +1058,284 @@ def count_active_jobs_by_mode_locked() -> dict[str, int]:
     return counts
 
 
-def can_start_job_locked(job: dict) -> bool:
-    active_total = len(ACTIVE_JOB_IDS)
-    if active_total >= MAX_TOTAL_CONCURRENT_JOBS:
+def resolve_job_memory(validated: dict, settings: dict) -> tuple[int, int] | None:
+    """1件の必要量を返す。実測していない設定なら None。"""
+    mode = validated["processing_mode"]
+    without_cnn = validated["without_cnn"]
+    all_extract = validated["all_extract"]
+    if mode == "rembg" and (
+        settings["rembg_model"] != DEFAULT_SETTINGS["rembg_model"]
+        or settings["rembg_alpha_matting"]
+    ):
+        return None
+    if mode == "standard" and validated["tool"] != "default":
+        return JOB_MEMORY_MIB[(validated["tool"], False, False)]
+    return JOB_MEMORY_MIB[(mode, without_cnn, all_extract)]
+
+
+def build_memory_record_key(validated: dict, settings: dict) -> str | None:
+    """カスタムモデルの使用量を記録するキーを返す。標準モデルだけなら None。"""
+    models = []
+    for name in ("yolo_model", "cnn_model"):
+        if settings[name] == DEFAULT_SETTINGS[name]:
+            models.append("standard")
+            continue
+        path = REPO_ROOT / settings[name]
+        files = [path] if path.is_file() else sorted(path.rglob("*"))
+        stats = [file.stat() for file in files if file.is_file()]
+        size = sum(stat.st_size for stat in stats)
+        modified = max((stat.st_mtime_ns for stat in stats), default=0)
+        models.append(f"{settings[name]}:{size}:{modified}")
+    if models == ["standard", "standard"]:
+        return None
+    return "|".join(
+        [
+            *models,
+            validated["processing_mode"],
+            validated["tool"],
+            f"wc={int(validated['without_cnn'])}",
+            f"all={int(validated['all_extract'])}",
+            f"dev={int(validated['dev_flag'])}",
+        ]
+    )
+
+
+def load_memory_records() -> dict[str, list[int]]:
+    try:
+        records = json.loads(MEMORY_RECORDS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return records if isinstance(records, dict) else {}
+
+
+def save_memory_record(key: str, gpu_mib: float, system_mib: float) -> None:
+    with MEMORY_RECORDS_LOCK:
+        MEMORY_RECORDS[key] = [round(gpu_mib), round(system_mib)]
+        temporary_path = MEMORY_RECORDS_PATH.with_suffix(".tmp")
+        temporary_path.write_text(
+            json.dumps(MEMORY_RECORDS, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary_path.replace(MEMORY_RECORDS_PATH)
+
+
+def needs_memory_record(job: dict) -> bool:
+    key = job["memory_record_key"]
+    return (
+        key is not None
+        and job["memory_mib"] is not None
+        and key not in MEMORY_RECORDS
+    )
+
+
+def get_job_memory(job: dict) -> tuple[int, int] | None:
+    record = MEMORY_RECORDS.get(job["memory_record_key"])
+    if job["memory_mib"] is None or record is None:
+        return job["memory_mib"]
+    return (
+        max(job["memory_mib"][0], record[0]),
+        max(job["memory_mib"][1], record[1]),
+    )
+
+
+def run_nvidia_smi(query: str) -> list[list[str]]:
+    result = subprocess.run(
+        ["nvidia-smi", query, "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    return [
+        [value.strip() for value in line.split(",")]
+        for line in result.stdout.splitlines()
+        if line.strip()
+    ]
+
+
+def list_process_tree(pid: int) -> list[psutil.Process]:
+    try:
+        process = psutil.Process(pid)
+        return [process, *process.children(recursive=True)]
+    except psutil.Error:
+        return []
+
+
+def read_process_memory_mib(process: psutil.Process) -> float:
+    try:
+        info = process.memory_full_info()
+    except psutil.Error:
+        return 0.0
+    return getattr(info, "pss", info.uss) / 2**20
+
+
+def read_gpu_usage() -> dict[int, float]:
+    usage: dict[int, float] = {}
+    for pid, used in run_nvidia_smi("--query-compute-apps=pid,used_memory"):
+        if pid.isdigit() and used.isdigit():
+            usage[int(pid)] = usage.get(int(pid), 0) + int(used)
+    return usage
+
+
+def read_job_usage(pid: int, gpu_usage: dict[int, float]) -> tuple[float, float]:
+    processes = list_process_tree(pid)
+    return (
+        sum(gpu_usage.get(process.pid, 0) for process in processes),
+        sum(read_process_memory_mib(process) for process in processes),
+    )
+
+
+def watch_job_memory(pid: int, finished: threading.Event, peak: list[float]) -> None:
+    while not finished.wait(MEMORY_RECORD_INTERVAL_SECONDS):
+        try:
+            usage = read_job_usage(pid, read_gpu_usage())
+        except (OSError, subprocess.SubprocessError):
+            continue
+        peak[0] = max(peak[0], usage[0])
+        peak[1] = max(peak[1], usage[1])
+
+
+def read_memory_state() -> dict | None:
+    """GPUとシステムメモリの空きと、実行中のジョブが使っている量を取得する。
+
+    NVIDIA GPU の情報を取得できないときは None を返す。
+    """
+    with JOBS_LOCK:
+        job_pids = {
+            job_id: JOBS[job_id]["pid"]
+            for job_id in ACTIVE_JOB_IDS
+            if job_id in JOBS and JOBS[job_id]["pid"] is not None
+        }
+
+    try:
+        gpu_usage = read_gpu_usage()
+        job_usage = {
+            job_id: read_job_usage(pid, gpu_usage) for job_id, pid in job_pids.items()
+        }
+
+        gpus = [
+            {"uuid": gpu_uuid, "total": int(total), "free": int(free)}
+            for gpu_uuid, total, free in run_nvidia_smi(
+                "--query-gpu=uuid,memory.total,memory.free"
+            )
+        ]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not gpus:
+        return None
+
+    memory = psutil.virtual_memory()
+    return {
+        "gpus": gpus,
+        "system_total": memory.total / 2**20,
+        "system_free": memory.available / 2**20,
+        "job_usage": job_usage,
+    }
+
+
+def refresh_memory_state(max_age: float = 0.0) -> dict | None:
+    global MEMORY_STATE, MEMORY_STATE_TIME
+    with MEMORY_STATE_LOCK:
+        if max_age <= 0 or time.monotonic() - MEMORY_STATE_TIME > max_age:
+            MEMORY_STATE = read_memory_state()
+            MEMORY_STATE_TIME = time.monotonic()
+        return MEMORY_STATE
+
+
+def find_job_gpu(job: dict, state: dict) -> dict:
+    for gpu in state["gpus"]:
+        if gpu["uuid"] == job["selected_gpu"]:
+            return gpu
+    return state["gpus"][0]
+
+
+def can_start_job(job: dict, active_jobs: list[dict], state: dict | None) -> bool:
+    if len(active_jobs) >= MAX_TOTAL_CONCURRENT_JOBS:
         return False
-    active_by_mode = count_active_jobs_by_mode_locked()
-    mode = job["processing_mode"]
-    return active_by_mode.get(mode, 0) < MODE_CONCURRENCY_LIMITS[mode]
+
+    # 初めて使うカスタムモデルは、使用量を記録するため単独で動かす
+    if (
+        state is not None
+        and active_jobs
+        and any(needs_memory_record(item) for item in (job, *active_jobs))
+    ):
+        return False
+
+    need = get_job_memory(job)
+    if (
+        state is None
+        or need is None
+        or any(active["memory_mib"] is None for active in active_jobs)
+    ):
+        mode = job["processing_mode"]
+        same_mode = sum(active["processing_mode"] == mode for active in active_jobs)
+        if same_mode >= MODE_CONCURRENCY_LIMITS[mode]:
+            return False
+    if state is None or need is None:
+        return True
+
+    gpu = find_job_gpu(job, state)
+    gpu_need, system_need = need
+    system_reserve = state["system_total"] * SYSTEM_RESERVE_RATIO
+    if not active_jobs and (
+        gpu["total"] - GPU_RESERVE_MIB < gpu_need
+        or state["system_total"] - system_reserve < system_need
+    ):
+        return True
+
+    gpu_budget = gpu["free"] - GPU_RESERVE_MIB
+    system_budget = state["system_free"] - system_reserve
+    for active in active_jobs:
+        active_need = get_job_memory(active)
+        if active_need is None:
+            continue
+        active_gpu_need, active_system_need = active_need
+        gpu_used, system_used = state["job_usage"].get(active["job_id"], (0, 0))
+        # 実行中のジョブは、今の使用量ではなく最大の必要量で数える
+        if find_job_gpu(active, state) is gpu:
+            gpu_budget -= active_gpu_need - min(gpu_used, active_gpu_need)
+        system_budget -= active_system_need - min(system_used, active_system_need)
+    return gpu_need <= gpu_budget and system_need <= system_budget
+
+
+def list_active_jobs_locked() -> list[dict]:
+    return [JOBS[job_id] for job_id in ACTIVE_JOB_IDS if job_id in JOBS]
+
+
+def calculate_concurrent_limit_locked(state: dict | None) -> int:
+    """実行中の件数に、同じ条件であと何件始められるかを足した数を返す。
+
+    条件は順番待ちの先頭、なければ最後に始めたジョブのものを使う。
+    """
+    active_jobs = list_active_jobs_locked()
+    reference_id = JOB_QUEUE[0] if JOB_QUEUE else LAST_STARTED_JOB_ID
+    reference = JOBS.get(reference_id) if reference_id is not None else None
+    if reference is None or (not active_jobs and not JOB_QUEUE):
+        return MAX_TOTAL_CONCURRENT_JOBS
+
+    candidate = {**reference, "job_id": ""}
+    while can_start_job(candidate, active_jobs, state):
+        active_jobs.append(candidate)
+    return len(active_jobs)
+
+
+def build_system_status() -> dict:
+    with JOBS_LOCK:
+        has_jobs = bool(ACTIVE_JOB_IDS or JOB_QUEUE)
+    state = refresh_memory_state(MEMORY_STATE_MAX_AGE_SECONDS) if has_jobs else None
+    with JOBS_LOCK:
+        active_count, queued_count = collect_system_counts_locked()
+        active_by_mode = count_active_jobs_by_mode_locked()
+        return {
+            "active_count": active_count,
+            "queued_count": queued_count,
+            "active_standard_count": active_by_mode["standard"],
+            "active_rembg_count": active_by_mode["rembg"],
+            "max_total_concurrent": calculate_concurrent_limit_locked(state),
+        }
 
 
 def build_job_payload_locked(job: dict) -> dict:
-    active_count, queued_count = collect_system_counts_locked()
-    active_by_mode = count_active_jobs_by_mode_locked()
     return {
         "job_id": job["job_id"],
         "file_name": job["file_name"],
@@ -1058,13 +1354,6 @@ def build_job_payload_locked(job: dict) -> dict:
         "error_message": job["error_message"],
         "logs": list(job["logs"]),
         "queue_position": job["queue_position"],
-        "active_count": active_count,
-        "queued_count": queued_count,
-        "active_standard_count": active_by_mode["standard"],
-        "active_rembg_count": active_by_mode["rembg"],
-        "max_total_concurrent": MAX_TOTAL_CONCURRENT_JOBS,
-        "max_standard_concurrent": MODE_CONCURRENCY_LIMITS["standard"],
-        "max_rembg_concurrent": MODE_CONCURRENCY_LIMITS["rembg"],
         "download_url": (
             url_for("download_result", filename=job["download_name"])
             if job["download_name"]
@@ -1074,31 +1363,54 @@ def build_job_payload_locked(job: dict) -> dict:
 
 
 def schedule_jobs() -> None:
+    global LAST_STARTED_JOB_ID
     to_start: list[str] = []
-    with JOBS_LOCK:
-        if JOB_QUEUE:
-            remaining_queue = deque()
-            while JOB_QUEUE and len(ACTIVE_JOB_IDS) < MAX_TOTAL_CONCURRENT_JOBS:
-                job_id = JOB_QUEUE.popleft()
+    with SCHEDULE_LOCK:
+        with JOBS_LOCK:
+            has_queue = bool(JOB_QUEUE)
+        state = refresh_memory_state() if has_queue else None
+        with JOBS_LOCK:
+            while JOB_QUEUE:
+                job_id = JOB_QUEUE[0]
                 job = JOBS.get(job_id)
                 if job is None or job["status"] != "queued":
+                    JOB_QUEUE.popleft()
                     continue
-                if not can_start_job_locked(job):
-                    remaining_queue.append(job_id)
-                    continue
+                if not can_start_job(job, list_active_jobs_locked(), state):
+                    break
+                JOB_QUEUE.popleft()
                 ACTIVE_JOB_IDS.add(job_id)
+                LAST_STARTED_JOB_ID = job_id
                 job["status"] = "running"
                 job["queue_position"] = 0
                 job["phase"] = "処理を開始しました。"
                 to_start.append(job_id)
-            while JOB_QUEUE:
-                remaining_queue.append(JOB_QUEUE.popleft())
-            JOB_QUEUE.extend(remaining_queue)
-        refresh_queue_positions_locked()
+            refresh_queue_positions_locked()
+            if JOB_QUEUE:
+                start_queue_recheck_locked()
 
     for job_id in to_start:
         worker = threading.Thread(target=execute_job, args=(job_id,), daemon=True)
         worker.start()
+
+
+def start_queue_recheck_locked() -> None:
+    global QUEUE_RECHECK_TIMER
+    if QUEUE_RECHECK_TIMER is not None:
+        return
+    QUEUE_RECHECK_TIMER = threading.Timer(QUEUE_RECHECK_SECONDS, recheck_queue)
+    QUEUE_RECHECK_TIMER.daemon = True
+    QUEUE_RECHECK_TIMER.start()
+
+
+def recheck_queue() -> None:
+    global QUEUE_RECHECK_TIMER
+    with JOBS_LOCK:
+        QUEUE_RECHECK_TIMER = None
+    schedule_jobs()
+
+
+MEMORY_RECORDS.update(load_memory_records())
 
 
 def finalize_job_slot(job_id: str) -> None:
@@ -1118,7 +1430,10 @@ def execute_job(job_id: str) -> None:
         output_root = job["output_root"]
         zip_path = job["zip_path"]
         upload_path = job["upload_path"]
+        record_key = job["memory_record_key"] if needs_memory_record(job) else None
 
+    finished = threading.Event()
+    peak = [0.0, 0.0]
     try:
         process = subprocess.Popen(
             command,
@@ -1134,6 +1449,13 @@ def execute_job(job_id: str) -> None:
             job = JOBS[job_id]
             job["pid"] = process.pid
 
+        if record_key is not None:
+            threading.Thread(
+                target=watch_job_memory,
+                args=(process.pid, finished, peak),
+                daemon=True,
+            ).start()
+
         assert process.stdout is not None
         for raw_line in process.stdout:
             with JOBS_LOCK:
@@ -1142,6 +1464,7 @@ def execute_job(job_id: str) -> None:
                 update_progress_from_line(job, raw_line)
 
         return_code = process.wait()
+        finished.set()
 
         if return_code != 0:
             with JOBS_LOCK:
@@ -1161,6 +1484,8 @@ def execute_job(job_id: str) -> None:
 
         created_zip = zip_output_dir(output_dir, zip_path)
         image_count = count_output_files(output_dir)
+        if record_key is not None and peak[0] > 0 and image_count > 0:
+            save_memory_record(record_key, *peak)
         with JOBS_LOCK:
             job = JOBS[job_id]
             job["status"] = "completed"
@@ -1176,6 +1501,7 @@ def execute_job(job_id: str) -> None:
                 job["phase"] = "内部エラーで停止しました。"
                 job["error_message"] = str(exc)
     finally:
+        finished.set()
         safe_unlink(upload_path)
         safe_rmtree(output_root)
         safe_rmtree(workspace_dir)
@@ -1202,6 +1528,8 @@ def validate_request_form():
         return None, ("ツール指定が不正です。", 400)
 
     all_extract = request.form.get("all_extract") == "on"
+    if tool == "kmeans_image_extractor" and all_extract:
+        return None, ("kmeans_image_extractor では抽出枚数を指定してください。", 400)
     without_cnn = request.form.get("without_cnn") == "on"
     dev_flag = request.form.get("dev_flag") == "on"
 
@@ -1246,8 +1574,6 @@ def index():
     return render_template(
         "index.html",
         max_total_concurrent=MAX_TOTAL_CONCURRENT_JOBS,
-        max_standard_concurrent=MODE_CONCURRENCY_LIMITS["standard"],
-        max_rembg_concurrent=MODE_CONCURRENCY_LIMITS["rembg"],
         selected_yolo_model=settings["yolo_model"],
         selected_cnn_model=settings["cnn_model"],
         selected_yolo_model_label=yolo_label_map.get(settings["yolo_model"], settings["yolo_model"]),
@@ -1347,20 +1673,7 @@ def model_check_page():
 
 @app.get("/system-status")
 def system_status():
-    with JOBS_LOCK:
-        active_count, queued_count = collect_system_counts_locked()
-        active_by_mode = count_active_jobs_by_mode_locked()
-    return jsonify(
-        {
-            "active_count": active_count,
-            "queued_count": queued_count,
-            "active_standard_count": active_by_mode["standard"],
-            "active_rembg_count": active_by_mode["rembg"],
-            "max_total_concurrent": MAX_TOTAL_CONCURRENT_JOBS,
-            "max_standard_concurrent": MODE_CONCURRENCY_LIMITS["standard"],
-            "max_rembg_concurrent": MODE_CONCURRENCY_LIMITS["rembg"],
-        }
-    )
+    return jsonify(build_system_status())
 
 
 @app.post("/api/focus-preview-jobs")
@@ -1565,6 +1878,8 @@ def create_job():
 
     output_stem = upload_path.stem
     output_root = workspace_dir / "croped_image" / output_stem
+    if validated["tool"] == "kmeans_image_extractor":
+        output_root = workspace_dir / "video_to_image" / "kmeans" / output_stem
     output_dir = output_root / output_subdir
     if validated["processing_mode"] == "rembg" and validated["dev_flag"]:
         output_dir = output_root
@@ -1595,6 +1910,9 @@ def create_job():
             "progress_percent": 0,
             "progress_text": "",
             "processing_mode": validated["processing_mode"],
+            "memory_mib": resolve_job_memory(validated, settings),
+            "memory_record_key": build_memory_record_key(validated, settings),
+            "selected_gpu": settings.get("selected_gpu"),
             "logs": deque(maxlen=200),
             "download_name": None,
             "image_count": 0,
