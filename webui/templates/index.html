@@ -37,11 +37,9 @@
             <p class="eyebrow">Mouse Profile Collector</p>
             <h1>Mouse Profile Collector WebUI</h1>
             <p class="lead">
-              複数動画を順次アップロードし、通常抽出は最大
-              {{ max_standard_concurrent }}
-              件、背景除去ありは最大 {{ max_rembg_concurrent
-              }}
-              件まで並列処理する試作画面です。設定画面で選んだモデルを新規ジョブに反映します。
+              複数動画を順次アップロードし、空きメモリと設定に応じて、最大
+              {{ max_total_concurrent }}
+              件まで自動で並列処理する試作画面です。設定画面で選んだモデルを新規ジョブに反映します。
             </p>
           </div>
           <div class="hero-logo-wrap" aria-hidden="true">
@@ -1121,7 +1119,7 @@
             throw new Error("status fetch failed");
           }
           const data = await response.json();
-          systemStatus.textContent = `現在 ${data.active_count} / ${data.max_total_concurrent} 件が実行中（通常 ${data.active_standard_count}/${data.max_standard_concurrent}、背景除去 ${data.active_rembg_count}/${data.max_rembg_concurrent}）、${data.queued_count} 件が順番待ちです。`;
+          systemStatus.textContent = `現在 ${data.active_count} / ${data.max_total_concurrent} 件が実行中（通常 ${data.active_standard_count}、背景除去 ${data.active_rembg_count}）、${data.queued_count} 件が順番待ちです。`;
         } catch (error) {
           systemStatus.textContent =
             "現在の利用状況を取得できませんでした。";

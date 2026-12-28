@@ -3,3 +3,4 @@ downloads/
 tmp/
 workspaces/
 __pycache__/
+memory_records.json

@@ -4,6 +4,7 @@ from pathlib import Path
 import cv2
 from tqdm import tqdm
 
+from muscut_functions.frame_store import DiskImageList
 from muscut_tools import kmeans
 
 
@@ -20,6 +21,7 @@ def main(movie_path, format_flag, cluster_num, kmeans_cnn):
     os.makedirs(save_path, exist_ok=True)
 
     for_kmeans_array = []
+    for_kmeans_fullframe = DiskImageList(f"{save_path}/fullframe_temp", format_flag)
     for_kmeans_frame_no = []
 
     cv2movie = cv2.VideoCapture(movie_file)
@@ -28,11 +30,13 @@ def main(movie_path, format_flag, cluster_num, kmeans_cnn):
 
     for idx, frame in tqdm(enumerate(frames)):
         ret, frame = cv2movie.read()
-        # img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        img = frame
-        # img = cv2.resize(img, (1280, 720))
-        for_kmeans_array.append(img)
+        if not ret:
+            break
+        for_kmeans_array.append(cv2.resize(frame, (224, 224)))
+        for_kmeans_fullframe.append(frame)
         for_kmeans_frame_no.append(idx)
+    cv2movie.release()
+    for_kmeans_fullframe.flush()
 
     kmeans.kmeans_main(
         save_path,
@@ -43,5 +47,7 @@ def main(movie_path, format_flag, cluster_num, kmeans_cnn):
         for_kmeans_frame_no,
         kmeans_cnn,
         dev_flag=False,
+        for_kmeans_fullframe=for_kmeans_fullframe,
     )
+    for_kmeans_fullframe.remove()
     print("\033[32mAll Done!\033[0m")

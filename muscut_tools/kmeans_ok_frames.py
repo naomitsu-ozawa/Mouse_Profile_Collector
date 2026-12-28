@@ -304,7 +304,7 @@ def create_npy_image_list(for_kmeans_array, kmeans_cnn):
         img_npys = np.stack(img_npys, axis=0)
         preds = np.concatenate(
             [
-                kmeans_cnn.predict(img_npys[i : i + 32], verbose=0)
+                kmeans_cnn.predict_on_batch(img_npys[i : i + 32])
                 for i in range(0, len(img_npys), 32)
             ],
             axis=0,

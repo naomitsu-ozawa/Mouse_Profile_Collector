@@ -34,6 +34,8 @@ import tensorflow as tf
 from matplotlib.animation import FuncAnimation, PillowWriter
 from mpl_toolkits.mplot3d import Axes3D
 
+from muscut_functions.frame_store import DiskImageList
+
 
 # t-SNE/UMAPの2次元散布図による可視化
 def plot_tsne2d(df, width=800, height=800, axis_label_prefix="TSNE"):
@@ -203,12 +205,22 @@ def process_images(
 ):
     for j in range(start, end):
         label = kmeans.labels_[j]
-        img = imgs_list[j]
         # file_number = str(frame_no).zfill(6)
         # file_number = for_kmeans_frame_no[j].zfill(6)
         file_number = str(for_kmeans_frame_no[j]).zfill(6)
 
         idx = idx_list[j]
+        if isinstance(imgs_list, DiskImageList):
+            os.replace(
+                imgs_list.paths[j],
+                save_path
+                + "cluster{}/{}".format(
+                    label,
+                    f"class{label}_{video_name}-{file_number}_idx{idx}.{format_flag}",
+                ),
+            )
+            continue
+        img = imgs_list[j]
         if format_flag == "jpg":
             cv2.imwrite(
                 save_path
@@ -292,7 +304,7 @@ def create_npy_image_list(for_kmeans_array, kmeans_cnn):
         img_npys = np.stack(img_npys, axis=0)
         preds = np.concatenate(
             [
-                kmeans_cnn.predict(img_npys[i : i + 32], verbose=0)
+                kmeans_cnn.predict_on_batch(img_npys[i : i + 32])
                 for i in range(0, len(img_npys), 32)
             ],
             axis=0,
